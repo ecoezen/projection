@@ -1079,6 +1079,173 @@ add_test(NAME hidden COMMAND true)
         )
       ))
 
+  (describe "With a configure preset that has binaryDir"
+    :var ((cmake-preset-file-with-bindir "{
+  \"version\": 6,
+  \"configurePresets\": [
+    {
+      \"name\": \"presetWithBinDir\",
+      \"binaryDir\": \"${sourceDir}/my-build\"
+    },
+    {
+      \"name\": \"presetNoBinDir\"
+    },
+    {
+      \"name\": \"presetInheritsBinDir\",
+      \"inherits\": \"presetWithBinDir\"
+    }
+  ],
+  \"buildPresets\": [
+    {
+      \"name\": \"buildForWithDir\",
+      \"configurePreset\": \"presetWithBinDir\"
+    },
+    {
+      \"name\": \"buildForNoDir\",
+      \"configurePreset\": \"presetNoBinDir\"
+    }
+  ],
+  \"testPresets\": [
+    {
+      \"name\": \"testForWithDir\",
+      \"configurePreset\": \"presetWithBinDir\"
+    },
+    {
+      \"name\": \"testForNoDir\",
+      \"configurePreset\": \"presetNoBinDir\"
+    }
+  ]
+}"))
+    (before-each
+      (+projection-setup-project-tree
+       `(("CMakePresets.json" . ,cmake-preset-file-with-bindir))))
+
+    ;; ── Build directory resolution ──
+
+    (it "Resolves build directory from preset binaryDir"
+      (let ((projection-cmake-preset 'silent))
+        (+interactively-set-cmake-preset 'configure "presetWithBinDir")
+        (expect (projection-cmake--build-directory)
+                :to-equal (expand-file-name "my-build"))))
+
+    (it "Falls back to default build dir when preset has no binaryDir"
+      (let ((projection-cmake-preset 'silent))
+        (+interactively-set-cmake-preset 'configure "presetNoBinDir")
+        (expect (projection-cmake--build-directory) :to-equal "build")))
+
+    (it "Override takes precedence over preset binaryDir"
+      (let ((projection-cmake-preset 'silent))
+        (+interactively-set-cmake-preset 'configure "presetWithBinDir")
+        (projection--cache-put (projection--current-project)
+                               'projection-cmake-build-directory-override "/custom")
+        (expect (projection-cmake--build-directory) :to-equal "/custom")))
+
+    (it "Resolves binaryDir through inheritance chain"
+      (let ((projection-cmake-preset 'silent))
+        (+interactively-set-cmake-preset 'configure "presetInheritsBinDir")
+        (expect (projection-cmake--build-directory)
+                :to-equal (expand-file-name "my-build"))))
+
+    ;; ── Configure command ──
+
+    (it "Omits -B when configure preset has binaryDir"
+      (let ((projection-cmake-preset 'silent))
+        (+interactively-set-cmake-preset 'configure "presetWithBinDir")
+        (+expect-interactive-command-calls-compile-with
+         #'projection-commands-configure-project
+         "cmake -S . --preset\\=presetWithBinDir")))
+
+    (it "Includes -B when configure preset lacks binaryDir"
+      (let ((projection-cmake-preset 'silent))
+        (+interactively-set-cmake-preset 'configure "presetNoBinDir")
+        (+expect-interactive-command-calls-compile-with
+         #'projection-commands-configure-project
+         "cmake -S . -B build --preset\\=presetNoBinDir")))
+
+    (it "Uses -B with override alongside --preset= when both are set"
+      (let ((projection-cmake-preset 'silent))
+        (+interactively-set-cmake-preset 'configure "presetWithBinDir")
+        (projection--cache-put (projection--current-project)
+                               'projection-cmake-build-directory-override "/tmp/custom-override")
+        (+expect-interactive-command-calls-compile-with
+         #'projection-commands-configure-project
+         "cmake -S . -B /tmp/custom-override --preset\\=presetWithBinDir")))
+
+    (it "Uses -B with override when no preset is active"
+      (let ((projection-cmake-preset 'disable))
+        (projection--cache-put (projection--current-project)
+                               'projection-cmake-build-directory-override "/tmp/custom-override")
+        (+expect-interactive-command-calls-compile-with
+         #'projection-commands-configure-project
+         "cmake -S . -B /tmp/custom-override")))
+
+    ;; ── Build command ──
+
+    (it "Omits --build dir when configure preset has binaryDir"
+      (let ((projection-cmake-preset 'silent))
+        (+interactively-set-cmake-preset 'configure "presetWithBinDir")
+        (+interactively-set-cmake-preset 'build "buildForWithDir")
+        (+expect-interactive-command-calls-compile-with
+         #'projection-commands-build-project
+         "cmake --build --preset\\=buildForWithDir")))
+
+    (it "Uses --build dir with override alongside --preset="
+      (let ((projection-cmake-preset 'silent))
+        (+interactively-set-cmake-preset 'configure "presetWithBinDir")
+        (+interactively-set-cmake-preset 'build "buildForWithDir")
+        (projection--cache-put (projection--current-project)
+                               'projection-cmake-build-directory-override "/custom")
+        (+expect-interactive-command-calls-compile-with
+         #'projection-commands-build-project
+         "cmake --build /custom --preset\\=buildForWithDir")))
+
+    (it "Uses --build dir with override when no preset is active"
+      (let ((projection-cmake-preset 'disable))
+        (projection--cache-put (projection--current-project)
+                               'projection-cmake-build-directory-override "/custom")
+        (+expect-interactive-command-calls-compile-with
+         #'projection-commands-build-project
+         "cmake --build /custom")))
+
+    ;; ── Test command ──
+
+    (it "Omits --test-dir when configure preset has binaryDir"
+      (let ((projection-cmake-preset 'silent))
+        (+interactively-set-cmake-preset 'configure "presetWithBinDir")
+        (+interactively-set-cmake-preset 'test "testForWithDir")
+        (+expect-interactive-command-calls-compile-with
+         #'projection-commands-test-project
+         "ctest --preset\\=testForWithDir")))
+
+    (it "Uses --test-dir with override alongside --preset="
+      (let ((projection-cmake-preset 'silent))
+        (+interactively-set-cmake-preset 'configure "presetWithBinDir")
+        (+interactively-set-cmake-preset 'test "testForWithDir")
+        (projection--cache-put (projection--current-project)
+                               'projection-cmake-build-directory-override "/custom")
+        (+expect-interactive-command-calls-compile-with
+         #'projection-commands-test-project
+         "ctest --test-dir /custom --preset\\=testForWithDir")))
+
+    (it "Uses --test-dir with override when no preset is active"
+      (let ((projection-cmake-preset 'disable))
+        (projection--cache-put (projection--current-project)
+                               'projection-cmake-build-directory-override "/custom")
+        (+expect-interactive-command-calls-compile-with
+         #'projection-commands-test-project
+         "ctest --test-dir /custom")))
+
+    ;; ── Install command ──
+
+    (it "Uses --install with override when no preset is active"
+      (let ((projection-cmake-preset 'disable))
+        (projection--cache-put (projection--current-project)
+                               'projection-cmake-build-directory-override "/custom")
+        (+expect-interactive-command-calls-compile-with
+         #'projection-commands-install-project
+         "cmake --install /custom")))
+    )
+
   (describe "With CMake presets and a CMake kits configuration"
     (before-each
       (+projection-setup-project-tree

@@ -42,6 +42,35 @@ directory is configured directly in the CMakePresets or elsewhere."
   :type '(optional string)
   :group 'projection-type-cmake)
 
+(projection--declare-cache-var
+  'projection-cmake-build-directory-override
+  :title "CMake build directory override"
+  :category "CMake"
+  :description "User override for the build directory (takes precedence over preset binaryDir)"
+  :hide t)
+
+;;;###autoload
+(defun projection-cmake-set-build-directory (project build-dir)
+  "Set CMake build directory override for PROJECT to BUILD-DIR.
+Pass nil or empty string to clear the override and revert to default
+or preset-based resolution."
+  (interactive
+   (let* ((project (projection--current-project))
+          (default-directory (project-root project))
+          (current (projection-cmake--build-directory 'expand))
+          (build-dir (read-directory-name
+                      (projection--prompt "Set CMake build directory: " project)
+                      (or current (project-root project)))))
+     (list project (unless (string-empty-p build-dir) build-dir))))
+  (projection--cache-put project 'projection-cmake-build-directory-override
+                          (when (and build-dir (not (string-empty-p build-dir)))
+                            build-dir)))
+
+(defun projection-cmake--build-directory-override ()
+  "Get the cached build directory override for the current project."
+  (when-let* ((project (projection--current-project 'no-error)))
+    (projection--cache-get project 'projection-cmake-build-directory-override)))
+
 
 
 ;; List CMake presets.
@@ -115,6 +144,57 @@ incompatible with the active configure preset.")
   (projection--log :debug "Reading CMake file-api file=%s." file)
   (let ((json-array-type 'list))
     (json-read-file file)))
+
+(defun projection-cmake--substitute-preset-variables (str preset-name project-root)
+  "Substitute CMake preset variables in STR.
+Replaces ${sourceDir}, ${sourceParentDir}, ${presetName}, and ${userHome}
+with their actual values."
+  (let ((source-dir (directory-file-name project-root))
+        (source-parent-dir (directory-file-name
+                            (file-name-directory (directory-file-name project-root))))
+        (user-home (expand-file-name "~")))
+    (s-replace-all `(("${sourceDir}" . ,source-dir)
+                     ("${sourceParentDir}" . ,source-parent-dir)
+                     ("${presetName}" . ,preset-name)
+                     ("${userHome}" . ,user-home))
+                   str)))
+
+(defun projection-cmake--resolve-preset-build-dir--inner (preset all-presets preset-name project-root)
+  "Walk PRESET and its inheritance chain through ALL-PRESETS to find binaryDir."
+  (or (when-let* ((raw (alist-get 'binaryDir preset)))
+        (projection-cmake--substitute-preset-variables raw preset-name project-root))
+      (when-let* ((inherits (alist-get 'inherits preset)))
+        (if (vectorp inherits)
+            (cl-some
+             (lambda (parent-name)
+               (when-let* ((parent (seq-find (lambda (p)
+                                               (equal (alist-get 'name p) parent-name))
+                                             all-presets)))
+                 (projection-cmake--resolve-preset-build-dir--inner
+                  parent all-presets preset-name project-root)))
+             (append inherits nil))
+          (when-let* ((parent (seq-find (lambda (p)
+                                          (equal (alist-get 'name p) inherits))
+                                        all-presets)))
+            (projection-cmake--resolve-preset-build-dir--inner
+             parent all-presets preset-name project-root))))))
+
+(defun projection-cmake--resolve-preset-build-dir (&optional preset-name)
+  "Resolve the build directory from configure preset PRESET-NAME.
+If PRESET-NAME is nil, use the active configure preset.  Returns the
+resolved binaryDir path (expanded absolute), or nil if none is set.
+Walks the inherits chain and substitutes preset variables."
+  (when-let* ((project (projection--current-project 'no-error))
+              (preset-name (or preset-name
+                               (let ((projection-cmake-preset 'silent))
+                                 (projection-cmake--preset 'configure))))
+              (configure-presets (projection-cmake--list-presets-for-build-type 'configure))
+              (preset (seq-find (lambda (p) (equal (alist-get 'name p) preset-name))
+                                configure-presets)))
+    (when-let* ((build-dir (projection-cmake--resolve-preset-build-dir--inner
+                            preset configure-presets preset-name
+                            (project-root project))))
+      (expand-file-name build-dir (project-root project)))))
 
 
 
@@ -757,6 +837,12 @@ BACKEND is \\='kits."
   (when (projection-cmake--command-options2 'configure backend)
     `((backend . ,backend))))
 
+(defun projection-cmake--command-options-use-preset-p (command-options)
+  "Return t if COMMAND-OPTIONS indicates using a --preset flag instead of explicit dir.
+Returns nil when a user override for the build directory is active."
+  (and (not (projection-cmake--build-directory-override))
+       (eq (alist-get 'backend command-options) 'presets)))
+
 
 
 ;; CMake file API [[man:cmake-file-api(7)]].
@@ -1164,13 +1250,22 @@ Place any -D options or extra flags you always want to use (for example
 When EXPAND is true this function will resolve the complete path to the
 build directory in a form that can be queried directly from elisp
 including any remote components of the project when
-`projection-cmake-build-directory-remote' is configured correctly."
-  (when projection-cmake-build-directory
-    (if expand
-        (projection--expand-file-name-in-project
-         projection-cmake-build-directory
-         projection-cmake-build-directory-remote)
-      projection-cmake-build-directory)))
+`projection-cmake-build-directory-remote' is configured correctly.
+
+Resolution order:
+1. User override (set via `projection-cmake-set-build-directory')
+2. Active configure preset's binaryDir (with variable substitution)
+3. `projection-cmake-build-directory' (default \"build\")"
+  (let ((effective-dir
+         (or (projection-cmake--build-directory-override)
+             (projection-cmake--resolve-preset-build-dir)
+             projection-cmake-build-directory)))
+    (when effective-dir
+      (if expand
+          (projection--expand-file-name-in-project
+           effective-dir
+           projection-cmake-build-directory-remote)
+        effective-dir))))
 
 (defun projection-cmake--install-command (&optional component)
   "Generate a CMake command to install COMPONENT."
@@ -1180,9 +1275,9 @@ including any remote components of the project when
      `(,@(projection--env-shell-command-prefix
           projection-cmake-environment-variables)
        "cmake"
-       ,@(if-let* ((build projection-cmake-build-directory))
+       ,@(if-let* ((build (projection-cmake--build-directory)))
              (list "--install" build)
-           (user-error "Cannot install unless `projection-cmake-build-directory' is set"))
+           (user-error "Cannot install unless a build directory is set"))
        ,@(when .configuration
            (list "--config" .configuration))
        ,@(when-let* ((verbose (projection-cmake--install-verbosely)))
@@ -1203,20 +1298,25 @@ including any remote components of the project when
   "Generate a CMake command optionally to run TARGET for BUILD-TYPE."
   (thread-first
     (let-alist (projection-cmake--command-options build-type)
-      (projection--join-shell-command
-       `(,@(projection--env-shell-command-prefix
-            (append .environment projection-cmake-environment-variables))
-         "cmake"
-         ,@(when-let* ((build projection-cmake-build-directory))
-             (list "--build" build))
-         ,@(when (eq build-type 'build)
-             (when-let* ((job-count (projection--guess-parallelism
-                                     projection-build-jobs)))
-               (list (concat "--parallel=" (number-to-string job-count)))))
-         ,@(when-let* ((verbose (projection-cmake--build-verbosely)))
-             (list "--verbose"))
-         ,@.args
-         ,@(when target (list "--target" target)))))
+      (let ((override (projection-cmake--build-directory-override)))
+        (projection--join-shell-command
+         `(,@(projection--env-shell-command-prefix
+              (append .environment projection-cmake-environment-variables))
+           "cmake"
+           ,@(if (and (eq .backend 'presets) (not override)
+                      (projection-cmake--resolve-preset-build-dir))
+                  ;; Preset has binaryDir: --build without dir, preset supplies it
+                  '("--build")
+                (when-let* ((build (projection-cmake--build-directory)))
+                  (list "--build" build)))
+           ,@(when (eq build-type 'build)
+               (when-let* ((job-count (projection--guess-parallelism
+                                       projection-build-jobs)))
+                 (list (concat "--parallel=" (number-to-string job-count)))))
+           ,@(when-let* ((verbose (projection-cmake--build-verbosely)))
+               (list "--verbose"))
+           ,@.args
+           ,@(when target (list "--target" target))))))
 
     (projection--attach-set-build-target-properties
      (when (and (eq build-type 'build) target)
@@ -1273,19 +1373,27 @@ key value pair set."
   "Helper function to  generate a CTest command.
 ARGV if provided will be appended to the command."
   (let-alist (projection-cmake--command-options 'test)
-    (projection--join-shell-command
-     `(,@(projection--env-shell-command-prefix
-          (append .environment
-                  projection-cmake-ctest-environment-variables))
-       "ctest"
-       ,@(when-let* ((build (projection-cmake--build-directory)))
-           (list "--test-dir" build))
-       ,@(when-let* ((job-count (projection--guess-parallelism
-                                 projection-test-jobs)))
-           (list "--parallel" (number-to-string job-count)))
-       ,@.args
-       ,@projection-cmake-ctest-options
-       ,@argv))))
+    (let ((override (projection-cmake--build-directory-override)))
+      (projection--join-shell-command
+       `(,@(projection--env-shell-command-prefix
+            (append .environment
+                    projection-cmake-ctest-environment-variables))
+         "ctest"
+         ,@(cond
+            ((and (eq .backend 'presets) (not override)
+                  (projection-cmake--resolve-preset-build-dir))
+             ;; Preset has binaryDir: skip --test-dir, preset supplies it
+             nil)
+            (t
+             ;; Otherwise: use explicit --test-dir
+             (when-let* ((build (projection-cmake--build-directory)))
+               (list "--test-dir" build))))
+         ,@(when-let* ((job-count (projection--guess-parallelism
+                                   projection-test-jobs)))
+             (list "--parallel" (number-to-string job-count)))
+         ,@.args
+         ,@projection-cmake-ctest-options
+         ,@argv)))))
 
 (defun projection-cmake--ctest-command (&optional type args)
   "Generate CTest command of type TYPE with ARGS.
@@ -1453,19 +1561,27 @@ directory is unknown and `projection-cmake-cache-file' is not absolute."))
 (defun projection-cmake-run-configure ()
   "Configure command generator for CMake projects."
   (let-alist (projection-cmake--command-options 'configure)
-    (projection--join-shell-command
-     `(,@(projection--env-shell-command-prefix
-          (append .environment projection-cmake-environment-variables))
-       "cmake"
-       "-S" "."
-       ,@(when-let* ((build (projection-cmake--build-directory)))
-           (list "-B" build))
-       ,@(when-let* ((log-level (projection-cmake--configure-log-level)))
-           (list (concat "--log-level=" log-level)))
-       ,@(when-let* ((build-type (projection-cmake--build-type)))
-           (list (concat "-DCMAKE_BUILD_TYPE=" build-type)))
-       ,@.args
-       ,@projection-cmake-configure-options))))
+    (let ((override (projection-cmake--build-directory-override)))
+      (projection--join-shell-command
+       `(,@(projection--env-shell-command-prefix
+            (append .environment projection-cmake-environment-variables))
+         "cmake"
+         "-S" "."
+         ,@(cond
+            ((and (eq .backend 'presets) (not override)
+                  (projection-cmake--resolve-preset-build-dir))
+             ;; Preset has binaryDir: skip -B, preset supplies it
+             nil)
+            (t
+             ;; Otherwise: use explicit -B
+             (when-let* ((build (projection-cmake--build-directory)))
+               (list "-B" build))))
+         ,@(when-let* ((log-level (projection-cmake--configure-log-level)))
+             (list (concat "--log-level=" log-level)))
+         ,@(when-let* ((build-type (projection-cmake--build-type)))
+             (list (concat "-DCMAKE_BUILD_TYPE=" build-type)))
+         ,@.args
+         ,@projection-cmake-configure-options)))))
 
 (defun projection-cmake-run-install ()
   "Install command generator for CMake projects."
